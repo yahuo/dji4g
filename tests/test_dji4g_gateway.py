@@ -7,8 +7,10 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import dji4g_gateway
+from dji4g_modem import SmsModemError
 
 
 def wait_until(predicate, timeout=2.0):
@@ -671,6 +673,79 @@ class GatewayWorkerTests(unittest.TestCase):
             ["second", "first"],
         )
 
+    def test_poll_frees_only_slots_whose_sms_is_stored(self):
+        modem = StorageModem(
+            {
+                "ME": [
+                    slot(incoming("001101", "first"), "ME", 0),
+                    slot(SimpleNamespace(raw_pdu="", sender="10086", text="broken"), "ME", 1),
+                    slot(incoming("00A1", "half", reference=9, total=2, part=1), "ME", 2),
+                ],
+                "SM": [slot(incoming("001102", "second"), "SM", 4)],
+            }
+        )
+        committed = []
+        delete = modem.delete_messages
+
+        def delete_after_commit(storage, indexes):
+            # A separate connection sees only committed rows.
+            reader = sqlite3.connect(self.store.database_path)
+            committed.append(
+                reader.execute(
+                    "SELECT (SELECT COUNT(*) FROM messages)"
+                    " + (SELECT COUNT(*) FROM concat_segments)"
+                ).fetchone()[0]
+            )
+            reader.close()
+            return delete(storage, indexes)
+
+        modem.delete_messages = delete_after_commit
+        self.gateway = dji4g_gateway.SmsGateway(
+            self.store, modem_factory=lambda: modem, poll_interval=60, status_interval=60
+        )
+        self.gateway.start()
+
+        self.assertTrue(wait_until(lambda: len(modem.deleted) == 2))
+        self.assertEqual(modem.deleted, [("ME", [0, 2]), ("SM", [4])])
+        self.assertEqual(committed, [3, 3])
+        self.assertEqual([m.text for m in modem.slots["ME"]], ["broken"])
+
+        # The other half still completes the long SMS after the first was freed.
+        modem.slots["ME"].append(
+            slot(incoming("00A2", " whole", reference=9, total=2, part=2), "ME", 0)
+        )
+        self.assertEqual(self.gateway.poll_now(), 1)
+        self.assertIn("half whole", [m["body"] for m in self.store.list_messages()])
+
+    def test_poll_keeps_sms_that_could_not_be_committed(self):
+        modem = StorageModem({"ME": [slot(incoming("001101", "first"), "ME", 0)]})
+        self.gateway = dji4g_gateway.SmsGateway(
+            self.store, modem_factory=lambda: modem, poll_interval=60, status_interval=60
+        )
+        with patch.object(self.store, "ingest", side_effect=sqlite3.OperationalError("full")) as ingest:
+            self.gateway.start()
+            self.assertTrue(wait_until(lambda: ingest.called))
+            self.gateway.stop()
+        self.assertEqual(modem.deleted, [])
+        self.assertEqual(len(modem.slots["ME"]), 1)
+
+    def test_refused_automatic_delete_stays_connected_and_is_retried(self):
+        modem = StorageModem({"ME": [slot(incoming("001101", "first"), "ME", 0)]})
+        modem.delete_error = SmsModemError("The modem rejected AT+CMGD")
+        self.gateway = dji4g_gateway.SmsGateway(
+            self.store, modem_factory=lambda: modem, poll_interval=60, status_interval=60
+        )
+        self.gateway.start()
+        self.assertTrue(wait_until(lambda: self.gateway.ready()))
+        self.gateway.poll_now()
+        self.assertTrue(self.gateway.ready())
+        self.assertEqual([m["body"] for m in self.store.list_messages()], ["first"])
+        self.assertEqual(len(modem.slots["ME"]), 1)
+
+        modem.delete_error = None
+        self.assertEqual(self.gateway.poll_now(), 0)
+        self.assertEqual(modem.slots["ME"], [])
+
     def test_cleanup_frees_only_slots_whose_sms_is_stored(self):
         modem = StorageModem(
             {
@@ -694,8 +769,8 @@ class GatewayWorkerTests(unittest.TestCase):
 
         result = self.gateway.cleanup_storage(timeout=2)
 
-        self.assertEqual(result, {"deleted": 3, "kept": 1})
-        self.assertEqual(modem.deleted, [("ME", [0, 2]), ("SM", [4])])
+        self.assertEqual(result, {"deleted": 1, "kept": 1})
+        self.assertEqual(modem.deleted, [("ME", [0]), ("SM", [4]), ("ME", [2])])
         self.assertEqual(
             sorted(message["body"] for message in self.store.list_messages()),
             ["first", "late", "second"],
@@ -707,8 +782,9 @@ class GatewayWorkerTests(unittest.TestCase):
         self.assertEqual(modem.max_active, 1)
         self.assertEqual(len(modem.thread_ids), 1)
 
-    def test_locally_deleted_sms_stays_deleted_and_cleanup_frees_its_slot(self):
+    def test_locally_deleted_sms_stays_deleted_and_poll_frees_its_slot(self):
         modem = StorageModem({"ME": [slot(incoming("001101", "first"), "ME", 0)]})
+        modem.delete_error = SmsModemError("refused")
         self.gateway = dji4g_gateway.SmsGateway(
             self.store,
             modem_factory=lambda: modem,
@@ -720,8 +796,10 @@ class GatewayWorkerTests(unittest.TestCase):
         self.assertTrue(self.store.delete_message(self.store.list_messages()[0]["id"]))
 
         self.assertEqual(self.gateway.poll_now(), 0)
+        self.assertEqual(len(modem.slots["ME"]), 1)
         self.assertEqual(self.store.list_messages(), [])
-        self.assertEqual(self.gateway.cleanup_storage(timeout=2), {"deleted": 1, "kept": 0})
+        modem.delete_error = None
+        self.assertEqual(self.gateway.poll_now(), 0)
         self.assertEqual(modem.slots["ME"], [])
         self.assertEqual(self.store.list_messages(), [])
 
@@ -743,8 +821,7 @@ class GatewayWorkerTests(unittest.TestCase):
         self.assertIsNone(self.gateway.status_snapshot()["last_error_code"])
 
     def test_cleanup_failure_is_reported_and_reconnects(self):
-        modem = StorageModem({"ME": [slot(incoming("001101", "first"), "ME", 0)], "SM": []})
-        modem.delete_error = OSError("unplugged")
+        modem = StorageModem({"ME": [], "SM": []})
         self.gateway = dji4g_gateway.SmsGateway(
             self.store,
             modem_factory=lambda: modem,
@@ -754,6 +831,9 @@ class GatewayWorkerTests(unittest.TestCase):
         )
         self.gateway.start()
         self.assertTrue(wait_until(lambda: self.gateway.ready()))
+        self.gateway.poll_now()
+        modem.slots["ME"].append(slot(incoming("001101", "first"), "ME", 0))
+        modem.delete_error = OSError("unplugged")
 
         with self.assertRaises(OSError):
             self.gateway.cleanup_storage(timeout=2)

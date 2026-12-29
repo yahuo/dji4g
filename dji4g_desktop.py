@@ -4,9 +4,9 @@
 The modem worker and message store run in this process; there is no network
 API. stdin/stdout carry UI requests and responses, not shell commands. No
 message content is logged. Only the user-confirmed send operation sends SMS,
-only a user-confirmed cleanup deletes SMS from the module, after they are
-stored locally, and only a user-confirmed delete removes one SMS from this
-machine.
+SMS are deleted from the module only after they are stored locally, by every
+poll and by a user-confirmed cleanup, and only a user-confirmed delete removes
+one SMS from this machine.
 """
 
 from __future__ import annotations
@@ -276,7 +276,7 @@ class DesktopController:
             self.draft = None
             return {"type": "cancelled"}
         if action == "delete":
-            # Local only: a copy on the module is left for cleanup to free.
+            # Local only: a copy on the module is left for the next poll to free.
             if request.get("confirmed") is not True:
                 raise DesktopError("必须先确认删除")
             identifier = request.get("id")

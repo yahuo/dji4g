@@ -26,6 +26,7 @@ from pathlib import Path
 from types import TracebackType
 from typing import Any, Callable, Iterable, Mapping, Protocol
 
+from dji4g_modem import SmsModemError
 from dji4g_paths import default_data_dir
 from dji4g_sms import build_submit_pdus, validate_phone_number
 
@@ -1985,6 +1986,7 @@ class SmsGateway:
         if method is None:
             raise GatewayUnavailable("modem adapter does not provide list_messages")
         ingested = 0
+        stored: dict[str, list[int]] = {}
         if _method_accepts_storage(method):
             batches = ((storage, method(storage)) for storage in self.storages)
         else:
@@ -1998,6 +2000,9 @@ class SmsGateway:
                     continue
                 if not result.duplicate:
                     ingested += 1
+                index = _object_field(message, "index")
+                if storage is not None and type(index) is int and index >= 0:
+                    stored.setdefault(storage, []).append(index)
         read_reports = getattr(modem, "read_delivery_reports", None)
         if read_reports is not None:
             for report in read_reports():
@@ -2009,7 +2014,21 @@ class SmsGateway:
             self._connected = True
             self._last_poll_at = _utc_now()
             self._last_error_code = None
+        self._free_stored_slots(modem, stored)
         return ingested
+
+    def _free_stored_slots(self, modem: ModemAdapter, stored: Mapping[str, list[int]]) -> None:
+        """Delete just-listed SMS from the module once they are committed here."""
+        delete_messages = getattr(modem, "delete_messages", None)
+        if delete_messages is None:
+            return
+        for storage, indexes in stored.items():
+            try:
+                delete_messages(storage, indexes)
+            except SmsModemError as error:
+                # The module answered but refused; the next poll lists and
+                # retries.  Transport errors propagate and reconnect.
+                LOGGER.warning("stored SMS left on the module (%s)", type(error).__name__)
 
     def _perform_cleanup(self) -> dict[str, int]:
         """Free module storage, deleting only SMS whose raw PDU is stored here.
